@@ -1,4 +1,4 @@
-# slide-rag (baseline)
+# slide-rag (udpate)
 
 End-to-end local RAG system over real-world PowerPoint presentations
 (`Forceless/Zenodo10K` — ~10,448 `.pptx` files crawled from Zenodo).
