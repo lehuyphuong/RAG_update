@@ -50,6 +50,7 @@ from qdrant_client.http.models import PointStruct
 
 from configs.settings import (
     COLLECTION_NAME,
+    DEDUP_MERGE_LOG_PATH,
     DEDUP_REPORT_PATH,
     IMAGE_VECTOR_NAME,
     RAW_PPTX_DIR,
@@ -58,6 +59,8 @@ from configs.settings import (
     UPSERT_BATCH_SIZE,
 )
 from src.dedup.gates import compute_signals, evaluate_pair
+from src.dedup.containment import check_containment
+from src.dedup.merger import merge_candidates
 from src.dedup.report import DedupReportWriter, DedupSummary
 from src.ingestion.chunker import chunk_decks
 from src.ingestion.embedder import embed_chunks_batched
@@ -104,6 +107,11 @@ def ingest(max_decks: int | None, recreate: bool, dedup: bool = False) -> None:
     report_writer = DedupReportWriter(DEDUP_REPORT_PATH) if dedup else None
     summary = DedupSummary() if dedup else None
     prev_signals = None
+    # chunk_store: chunk_id => info needed by Step 4 merger
+    # (built during the main loop, used after all points are upserted)
+    chunk_store: dict = {}
+    # candidate GateResults collected for Step 4 (populated after Step 3)
+    candidate_results: list = []
 
     t_embed_upsert_start = time.perf_counter()
 
@@ -116,8 +124,24 @@ def ingest(max_decks: int | None, recreate: bool, dedup: bool = False) -> None:
                 and sig.slide_index == prev_signals.slide_index + 1
             ):
                 result = evaluate_pair(prev_signals, sig)
+                # Step 3: containment check for candidate pairs
+                if result.candidate_pair:
+                    containment = check_containment(
+                        result,
+                        text_a=prev_signals.text,
+                        text_b=sig.text,
+                    )
+                    result.containment_direction = containment.containment_direction
+                    result.containment_confidence = containment.containment_confidence
+                    result.containment_r_a2b = containment.r_a2b
+                    result.containment_r_b2a = containment.r_b2a
+                    result.containment_n_sent_a = containment.n_sentences_a
+                    result.containment_n_sent_b = containment.n_sentences_b
+                    result.containment_tier = containment.tier
                 report_writer.write(result)
                 summary.add(result)
+                if result.candidate_pair:
+                    candidate_results.append(result)
             prev_signals = sig
 
         upsert_buffer.append(
@@ -137,6 +161,22 @@ def ingest(max_decks: int | None, recreate: bool, dedup: bool = False) -> None:
                 },
             )
         )
+
+        # Build chunk_store entry for Step 4 (always, even without --dedup,
+        # so the structure stays consistent; only used if dedup=True)
+        if dedup:
+            chunk_store[chunk["chunk_id"]] = {
+                "text": chunk["text"],
+                "image_path": chunk.get("image_path"),
+                "deck_id": chunk["deck_id"],
+                "deck_title": chunk["deck_title"],
+                "slide_index": chunk["slide_index"],
+                "point_id": point_id,
+                "has_image": has_image,
+                "image_vector": image_vector,
+                "text_vector": text_vector,
+            }
+
         point_id += 1
         if has_image:
             total_with_image += 1
@@ -164,7 +204,7 @@ def ingest(max_decks: int | None, recreate: bool, dedup: bool = False) -> None:
     t_embed_upsert_end = time.perf_counter()
     t_total_end = time.perf_counter()
 
-    # ── Report ───────────────────────────────────────────────────────────
+    # Report
     total_time_s = t_total_end - t_total_start
     embed_upsert_time_s = t_embed_upsert_end - t_embed_upsert_start
 
@@ -204,6 +244,32 @@ def ingest(max_decks: int | None, recreate: bool, dedup: bool = False) -> None:
         report_writer.close()
         summary.log_summary()
         logger.info("Dedup pair report written to: %s", DEDUP_REPORT_PATH)
+
+        # Step 4: extractive merge
+        if candidate_results:
+            logger.info(
+                "Step 4: running extractive merge on %d candidate pairs...",
+                len(candidate_results),
+            )
+            t_merge_start = time.perf_counter()
+            actions = merge_candidates(candidate_results, chunk_store, client)
+            t_merge_end = time.perf_counter()
+            n_merged = len(actions)
+            n_absorb = sum(1 for a in actions if a.merge_strategy == "absorb")
+            n_union = sum(1 for a in actions if a.merge_strategy == "union")
+            logger.info(
+                "Step 4 complete: %d merges in %.1fs "
+                "(%d absorb, %d union) — merge log: %s",
+                n_merged,
+                t_merge_end - t_merge_start,
+                n_absorb,
+                n_union,
+                DEDUP_MERGE_LOG_PATH,
+            )
+            # Refresh stats after merge (points deleted + new points added)
+            stats = collection_stats()
+        else:
+            logger.info("Step 4: no candidate pairs to merge.")
 
 
 def main() -> None:

@@ -12,7 +12,12 @@ pymupdf>=1.24.0       # rasterize LibreOffice-exported PDF pages to PNG
 Pillow>=10.0.0
 
 # Dedup Step 1 (lexical gate): perceptual hashing for layout similarity
-ImageHash>=4.3.2
+ImageHash>=4.3.1
+
+# Dedup Step 3 (containment check): NLI cross-encoder for semantic_incremental
+# Tier 2 (structural_incremental) uses stdlib difflib only -- no extra package.
+# Tier 3 requires the cross-encoder; Tier 1 (exact_duplicate) needs nothing.
+sentence-transformers>=3.0.0   # provides CrossEncoder + model download
 
 # Image embedding (CLIP, local inference — requires a working torch install)
 # CPU-only:  pip install torch --index-url https://download.pytorch.org/whl/cpu
